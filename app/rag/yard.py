@@ -529,6 +529,16 @@ class LumberYard:
             for match in matches
         ]
 
+    def boards(
+        self,
+        include_review: bool = False,
+    ) -> list[StoredBoard]:
+        """All boards eligible for retrieval."""
+        return [
+            self._to_board(row)
+            for row in self._searchable_rows(include_review)
+        ]
+
     def count(
         self,
         grade: Grade | None = None,

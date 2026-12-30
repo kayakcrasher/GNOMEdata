@@ -38,10 +38,19 @@ involved, and online lookup is not implemented.
 
 ### Search modes
 
-- **Keyword (default):** no setup needed.
-- **Semantic:** set `HUGGINGFACE_TOKEN` (and optionally
-  `GNOMEDATA_EMBEDDING_MODEL`) before adding documents. Questions then use
-  vector search first and fall back to keywords.
+- **Keyword (default, no setup):** BM25 ranking with light stemming
+  ("roofs" matches "roofing") and a small list of business synonyms
+  ("guarantee" also finds "warranty"), in `app/rag/lexical.py`. Pure
+  Python, so it runs on a phone.
+- **Semantic + keyword:** set `HUGGINGFACE_TOKEN` (and optionally
+  `GNOMEDATA_EMBEDDING_MODEL`) before adding documents. Vector and keyword
+  rankings are then merged with reciprocal rank fusion.
+
+`tests/data/retrieval_benchmark.json` holds sample documents and questions
+with the right answer for each; `tests/test_lexical.py` checks retrieval
+stays at least as good as now (top result correct for 10/10 dev questions
+and 7/8 held-out questions; before BM25: 4/10 and 6/8). Add your own
+questions there when you change search.
 
 ### Environment variables
 
