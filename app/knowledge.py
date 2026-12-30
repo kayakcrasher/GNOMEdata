@@ -3,9 +3,10 @@
 Each collection is its own Lumber Yard database under
 ``<data_dir>/collections/<collection_id>.db``.
 
-Retrieval is lexical by default. When HUGGINGFACE_TOKEN is set, boards are
-also embedded and questions are answered by vector search first, with
-lexical search as the fallback.
+Retrieval is BM25 keyword search with stemming and business synonyms
+(app/rag/lexical.py). When HUGGINGFACE_TOKEN is set, boards are also
+embedded, and vector and keyword rankings are merged (reciprocal rank
+fusion), so either one can surface the right passage.
 
 Answers are extractive: the best-matching passage, trimmed. No language
 model is involved, so an answer is never more than what a document says.
@@ -23,19 +24,12 @@ from app.rag.huggingface_embedder import (
     HuggingFaceConfig,
     HuggingFaceEmbedder,
 )
+from app.rag.lexical import bm25, fuse
 from app.rag.pipeline import MillPipeline
 from app.rag.yard import LumberYard, SearchResult
 
 COLLECTION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ANSWER_CHARS = 600
-
-STOPWORDS = frozenset("""
-a an and are as at be but by can could do does for from had has have
-how i if in is it its me my of on or our please so that the their them
-then there they this to us was we what when where which who why will
-with would you your
-""".split())
-
 
 class KnowledgeError(ValueError):
     """A request the knowledge service cannot fulfil."""
@@ -104,18 +98,53 @@ def ingest(
     }
 
 
-def _keywords(question: str) -> str:
-    words = re.findall(r"[\w'-]+", question.casefold())
-    kept = [word for word in words if word not in STOPWORDS]
-    return " ".join(kept or words)
-
-
 def _answer_from(result: SearchResult) -> str:
     text = " ".join(result.board.text.split())
     if len(text) <= ANSWER_CHARS:
         return text
     cut = text.rfind(" ", 0, ANSWER_CHARS)
     return text[: cut if cut > 0 else ANSWER_CHARS] + "…"
+
+
+def _keyword_results(yard, question, limit):
+    boards = yard.boards(include_review=True)
+    scores = bm25(question, [board.text for board in boards])
+    ranked = sorted(
+        (
+            SearchResult(board=board, score=score)
+            for board, score in zip(boards, scores)
+            if score > 0
+        ),
+        key=lambda result: (-result.score, result.board.board_id),
+    )
+    return ranked[:limit]
+
+
+def _retrieve(yard, question, limit, embedder):
+    keyword = _keyword_results(yard, question, limit)
+
+    if embedder is None:
+        return keyword
+
+    try:
+        vector = yard.vector_search(
+            embedder.embed(question),
+            limit=limit,
+            minimum_similarity=0.3,
+            include_review=True,
+        )
+    except (httpx.HTTPError, ValueError, KeyError):
+        return keyword
+
+    if not vector:
+        return keyword
+
+    by_id = {r.board.board_id: r for r in vector + keyword}
+    order = fuse([
+        [r.board.board_id for r in vector],
+        [r.board.board_id for r in keyword],
+    ])
+    return [by_id[board_id] for board_id in order[:limit]]
 
 
 def query(
@@ -136,23 +165,7 @@ def query(
 
     if path.exists():
         with LumberYard(path) as yard:
-            if embedder is not None:
-                try:
-                    results = yard.vector_search(
-                        embedder.embed(question),
-                        limit=limit,
-                        minimum_similarity=0.3,
-                        include_review=True,
-                    )
-                except (httpx.HTTPError, ValueError, KeyError):
-                    results = []
-
-            if not results:
-                results = yard.search(
-                    _keywords(question),
-                    limit=limit,
-                    include_review=True,
-                )
+            results = _retrieve(yard, question, limit, embedder)
 
     return {
         "question": question,
